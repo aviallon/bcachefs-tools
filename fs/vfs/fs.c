@@ -571,11 +571,7 @@ static struct bch_inode_info *bch2_inode_hash_insert(struct bch_fs *c,
 	ret = rhltable_insert(&c->vfs.inodes_by_inum_table,
 			      &inode->ei_inum_hash.hash,
 			      bch2_vfs_inodes_by_inum_params);
-	if (unlikely(ret)) {
-		clear_bit(EI_INODE_HASHED, &inode->ei_flags);
-		bch2_discard_unhashed_inode(inode);
-		return ERR_PTR(ret);
-	}
+	BUG_ON(ret);
 
 retry:
 	ret = rhashtable_lookup_insert_key(&c->vfs.inodes_table,
