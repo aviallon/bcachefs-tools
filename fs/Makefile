@@ -196,6 +196,7 @@ bcachefs-y		:=			\
 	snapshots/delete.o			\
 	snapshots/snapshot.o			\
 	snapshots/subvolume.o			\
+	util/async_exec.o			\
 	util/clock.o				\
 	util/cuckoo.o				\
 	util/darray.o				\

@@ -47,6 +47,8 @@ use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use core::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
 
 #[cfg(kernel)]
+use crate::c;
+#[cfg(kernel)]
 use kernel::{
     prelude::*,
     sync::Arc,
@@ -185,7 +187,14 @@ pub fn system_unbound() -> &'static Queue {
 
 #[cfg(kernel)]
 pub fn system_unbound() -> &'static Queue {
-    kernel::workqueue::system_unbound()
+    // The kernel crate renamed its accessor for this queue in 7.3:
+    // system_unbound() is gone, system_dfl() replaces it, and 7.2 has only the
+    // former. C carries the version test (bch2_system_dfl_wq(), see
+    // util/async_exec.c), so this side has one name for every kernel.
+    //
+    // SAFETY: bch2_system_dfl_wq() is one of the kernel's static system
+    // workqueues, which outlive every filesystem.
+    unsafe { Queue::from_raw(c::bch2_system_dfl_wq() as *const _) }
 }
 
 // ---- WaitGroup: an async fork-join barrier ----

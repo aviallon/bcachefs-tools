@@ -68,6 +68,13 @@
 #endif
 #endif
 
+/*
+ * The unbound system workqueue, for Rust, which cannot test the kernel version:
+ * see util/async_exec.c. Returned as void * so it crosses into the kernel
+ * crate's own bindings without a second, incompatible workqueue_struct.
+ */
+void *bch2_system_dfl_wq(void);
+
 #include "bcachefs_format.h"
 #include "errcode.h"
 #include "opts.h"
