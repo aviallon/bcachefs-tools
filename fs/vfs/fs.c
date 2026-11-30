@@ -1148,12 +1148,29 @@ static struct dentry *bch2_lookup(struct inode *vdir, struct dentry *dentry,
 	int ret = bch2_hash_info_init(c, &dir->ei_inode, &hash);
 	bch_err_fn(c, ret);
 	if (ret)
-		return d_splice_alias(NULL, dentry);
+		/*
+		 * A failure here (casefolded directory, casefold not enabled
+		 * on this filesystem) is not "no such name": answering with a
+		 * negative dentry would make the directory look empty.
+		 */
+		return ERR_PTR(bch2_err_class(ret));
 
 	struct bch_inode_info *inode;
-	bch2_trans_do(c,
+	ret = bch2_trans_do(c,
 		PTR_ERR_OR_ZERO(inode = bch2_lookup_trans(trans, inode_inum(dir),
 							  &hash, &dentry->d_name)));
+	/*
+	 * ENOENT is the normal "no such name" answer and has to stay a
+	 * negative dentry: lookup_open() calls ->lookup() with LOOKUP_CREATE
+	 * and turns an ERR_PTR(-ENOENT) into a failed open(O_CREAT). Every
+	 * other error is real and must be reported as such - turning it into
+	 * "this name does not exist" is how an allocation failure in
+	 * bch2_new_inode() or bch2_inode_hash_insert() used to be reported as
+	 * a hidden ENOENT for a file that does exist.
+	 */
+	if (ret && !bch2_err_matches(ret, ENOENT))
+		return ERR_PTR(bch2_err_class(ret));
+
 	if (IS_ERR(inode))
 		inode = NULL;
 
