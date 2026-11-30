@@ -488,51 +488,147 @@ static int inum_hash_guard_set(struct inum_hash_guard *g, subvol_inum inum)
 	return 0;
 }
 
+/*
+ * Throw away an inode that never made it into the inode cache: either another
+ * inode with the same key won the race, or an insertion failed.
+ */
+static void bch2_discard_unhashed_inode(struct bch_inode_info *inode)
+{
+	/*
+	 * bcachefs doesn't use I_NEW; we have no use for it since we only
+	 * insert fully created inodes in the inode hash table. But
+	 * discard_new_inode() expects it to be set...
+	 */
+	inode_state_set_raw(&inode->v, I_NEW);
+	/*
+	 * We don't want bch2_evict_inode() to delete the inode on disk: the
+	 * inode was never handed to any caller. Normally new inodes don't
+	 * have nlink == 0 - except tmpfiles do...
+	 */
+	set_nlink(&inode->v, 1);
+	discard_new_inode(&inode->v);
+}
+
+/*
+ * Drop our by-inode-number entry, and EI_INODE_HASHED with it.
+ *
+ * The flag is cleared first, the same order as bch2_inode_hash_remove(): a
+ * concurrent bch2_inode_hash_find() must not be able to take a new reference
+ * to an inode that is leaving the inode cache. Unlike there, this clear_bit()
+ * needs no i_lock: every caller unhashes an inode that was never inserted in
+ * inodes_table, so bch2_inode_hash_find() cannot reach it. An inode that is
+ * reachable must go through bch2_inode_hash_remove() and its test_and_clear.
+ *
+ * Returns true when the entry is gone, i.e. when the inode is unreachable and
+ * may be freed. Removal cannot fail - the entry was just inserted, and
+ * rhltable_remove() only ever returns 0 or -ENOENT - so a failure is WARN()ed
+ * rather than BUG_ON()ed, which would be the very crash class this code exists
+ * to avoid. When it does fail, though, the inode must NOT be freed:
+ * rhltable_remove() unlinks an entry while an RCU walker already inside
+ * bch2_inode_or_descendents_is_open() may still be dereferencing it, so
+ * freeing here would be a use-after-free. A deliberately leaked inode is the
+ * lesser evil.
+ */
+static bool bch2_inode_hash_unhash(struct bch_fs *c, struct bch_inode_info *inode)
+{
+	clear_bit(EI_INODE_HASHED, &inode->ei_flags);
+
+	return !WARN_ON_ONCE(rhltable_remove(&c->vfs.inodes_by_inum_table,
+					     &inode->ei_inum_hash.hash,
+					     bch2_vfs_inodes_by_inum_params));
+}
+
 static struct bch_inode_info *bch2_inode_hash_insert(struct bch_fs *c,
 						     struct btree_trans *trans,
 						     struct bch_inode_info *inode)
 {
-	struct bch_inode_info *old = inode;
+	struct bch_inode_info *old;
+	int ret;
 
 	set_bit(EI_INODE_HASHED, &inode->ei_flags);
+
+	/*
+	 * Insert into the by-inode-number table first.
+	 *
+	 * The invariant this function has to preserve, on the error paths as
+	 * well as on success, is the one that matters functionally: an inode
+	 * reachable through bch2_inode_hash_find() always has its
+	 * by-inode-number entry. bch2_inode_or_descendents_is_open() answers
+	 * "not open" from that second table alone, and fsck deletes unlinked
+	 * inodes it believes are not open - so an inode findable in the cache
+	 * with no by-inode-number entry is the state that must never exist.
+	 * Inserting here first means that window never opens.
+	 *
+	 * The opposite - a by-inode-number entry with no cache entry - is
+	 * harmless and transient. It is also why bch2_inode_hash_remove() may
+	 * remove *this* entry first: it clears EI_INODE_HASHED under i_lock
+	 * before it does, so no concurrent bch2_inode_hash_find() can newly
+	 * reference the inode from that point on.
+	 *
+	 * This keeps the failure paths simple too: this is the only insertion
+	 * that may need an undo.
+	 */
+	ret = rhltable_insert(&c->vfs.inodes_by_inum_table,
+			      &inode->ei_inum_hash.hash,
+			      bch2_vfs_inodes_by_inum_params);
+	if (unlikely(ret)) {
+		clear_bit(EI_INODE_HASHED, &inode->ei_flags);
+		bch2_discard_unhashed_inode(inode);
+		return ERR_PTR(ret);
+	}
+
 retry:
-	if (unlikely(rhashtable_lookup_insert_key(&c->vfs.inodes_table,
+	ret = rhashtable_lookup_insert_key(&c->vfs.inodes_table,
 					&inode->ei_inum_hash.inum,
 					&inode->hash,
-					bch2_vfs_inodes_params))) {
+					bch2_vfs_inodes_params);
+	if (unlikely(ret)) {
+		/*
+		 * rhashtable_lookup_insert_key() returns -EEXIST when another
+		 * thread already has this inode in cache, but a real error
+		 * otherwise: the insert may allocate (a nested bucket table)
+		 * with GFP_ATOMIC, which fails under memory pressure with
+		 * -ENOMEM, and a concurrent rehash can fail it with -EBUSY.
+		 * Only -EEXIST can be resolved by looking the other inode up.
+		 */
+		if (ret != -EEXIST)
+			goto err;
+
 		old = bch2_inode_hash_find(c, trans, inode_inum(inode));
+		if (IS_ERR(old)) {
+			ret = PTR_ERR(old);
+			goto err;
+		}
 		if (!old)
 			goto retry;
 
-		clear_bit(EI_INODE_HASHED, &inode->ei_flags);
-
 		/*
-		 * bcachefs doesn't use I_NEW; we have no use for it since we
-		 * only insert fully created inodes in the inode hash table. But
-		 * discard_new_inode() expects it to be set...
+		 * Another inode with the same key is in cache, and is the one
+		 * returned: drop ours again - unless undoing the
+		 * by-inode-number insertion fails, in which case it is
+		 * deliberately leaked (see bch2_inode_hash_unhash()).
 		 */
-		inode_state_set_raw(&inode->v, I_NEW);
-		/*
-		 * We don't want bch2_evict_inode() to delete the inode on disk,
-		 * we just raced and had another inode in cache. Normally new
-		 * inodes don't have nlink == 0 - except tmpfiles do...
-		 */
-		set_nlink(&inode->v, 1);
-		discard_new_inode(&inode->v);
+		if (bch2_inode_hash_unhash(c, inode))
+			bch2_discard_unhashed_inode(inode);
 		return old;
-	} else {
-		int ret = rhltable_insert(&c->vfs.inodes_by_inum_table,
-					  &inode->ei_inum_hash.hash,
-					  bch2_vfs_inodes_by_inum_params);
-		BUG_ON(ret);
-
-		inode_fake_hash(&inode->v);
-
-		inode_sb_list_add(&inode->v);
-
-		fast_list_set(&c->vfs.inodes, inode->ei_inodes_idx, inode);
-		return inode;
 	}
+
+	inode_fake_hash(&inode->v);
+
+	inode_sb_list_add(&inode->v);
+
+	fast_list_set(&c->vfs.inodes, inode->ei_inodes_idx, inode);
+	return inode;
+err:
+	/*
+	 * The inode never went into the inode cache, so undoing the
+	 * by-inode-number insertion is all there is to do - and if even that
+	 * fails, the inode is deliberately leaked (see
+	 * bch2_inode_hash_unhash()).
+	 */
+	if (bch2_inode_hash_unhash(c, inode))
+		bch2_discard_unhashed_inode(inode);
+	return ERR_PTR(ret);
 }
 
 static struct inode *bch2_alloc_inode(struct super_block *sb)
