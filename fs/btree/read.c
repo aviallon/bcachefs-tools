@@ -426,6 +426,22 @@ static int btree_node_bkey_val_validate(struct bch_fs *c, struct btree *b,
 	};
 	return bch2_bkey_val_validate(c, k, &from);
 }
+/*
+ * A bset was dropped: the replica being read lost keys, so record that as its
+ * error, to be counted if this is the replica the read ends up using.
+ * Backport note: master has this as NoexclValidateCtx::keys_lost(), and a
+ * dedicated keys-lost errcode that v1.39.7 does not have.
+ */
+static void btree_node_read_keys_lost(struct bch_fs *c, struct bch_dev *ca,
+				      struct bch_io_failures *failed)
+{
+	if (!failed)
+		return;
+
+	bch2_dev_io_failures_mut(failed, ca->dev_idx)->errcode =
+		bch_err_throw(c, btree_node_validate_err);
+}
+
 
 static int bset_key_validate(struct bch_fs *c, struct btree *b,
 			     struct bkey_s_c k,
@@ -751,6 +767,20 @@ int bch2_btree_node_read_done(struct bch_fs *c, struct bch_dev *ca,
 						"decrypting btree node: %s", bch2_err_str(ret)))
 					goto fsck_err;
 			}
+		}
+
+		/*
+		 * The bset code addresses keys by u16 offsets from b->data, and a
+		 * 512k node's end is one past the last: no bset may end there
+		 */
+		if (btree_err_on(vstruct_end(i) == (u64 *) b->data + U16_MAX + 1,
+				 FSCK_CAN_FIX,
+				 c, ca, b, i, NULL,
+				 bset_past_end_of_btree_node,
+				 "bset ends at the end of the btree node, u64 %u: past the last u16 offset",
+				 U16_MAX + 1)) {
+			i->u64s = 0;
+			btree_node_read_keys_lost(c, ca, failed);
 		}
 
 		b->version_ondisk = min(b->version_ondisk,
