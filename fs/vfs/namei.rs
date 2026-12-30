@@ -286,21 +286,17 @@ pub(crate) struct DirOps;
 impl InodeOps for DirOps {
     type Inode = InodeInfo;
 
-    /// A name that isn't there (ENOENT) is a negative dentry, which
-    /// open(O_CREAT) needs; every other error - a casefolded directory whose
-    /// casefold is off, a subvolume being deleted (ESTALE) - is the lookup's,
-    /// not "no such name".
+    /// Any error is a negative dentry, as C had it - but a subvolume being
+    /// deleted, which is ESTALE.
     fn lookup(dir: &InodeInfo, dentry: Dentry<'_>, _flags: u32) -> *mut c::dentry {
         let fs = dir.fs();
 
-        let hash = match fs.log().err_fn(str_hash::hash_info_init(fs, &dir.inode())) {
-            Ok(hash) => hash,
-            Err(e) => return crate::os::ops::err_ptr_of(e),
+        let Ok(hash) = fs.log().err_fn(str_hash::hash_info_init(fs, &dir.inode())) else {
+            return dentry.splice_alias(None);
         };
         let inode = match dir.lookup(&hash, dentry.name()) {
-            Ok(inode) => Some(inode),
-            Err(e) if e.matches(Errno::ENOENT) => None,
-            Err(e) => return crate::os::ops::err_ptr_of(e),
+            Err(e) if e.matches(Errcode::ESTALE_subvolume_revoked) => return crate::os::ops::err_ptr_of(e),
+            ret => ret.ok(),
         };
 
         // No negative dentries in a casefolded directory: one for "blAH" would
