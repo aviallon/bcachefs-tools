@@ -21,6 +21,12 @@ pub fn is_vmalloc_addr<T>(_p: *const T) -> bool {
     false
 }
 
+/// Userspace addresses aren't the kernel's direct map: as C's __KERNEL__
+/// guard, no check here.
+pub fn virt_addr_valid<T>(_p: *const T) -> bool {
+    true
+}
+
 /// @buf filled from the OS's CSPRNG. It can't fail - getrandom(2) blocks
 /// until the pool is seeded - but for a broken system.
 pub fn random_bytes(buf: &mut [u8]) {

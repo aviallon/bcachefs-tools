@@ -70,6 +70,12 @@ pub fn is_vmalloc_addr<T>(p: *const T) -> bool {
     unsafe { c::is_vmalloc_addr(p.cast()) }
 }
 
+/// Whether @p is an addressable kernel address: as virt_addr_valid(), a
+/// macro on some arches, so codegen.h's wrapper.
+pub fn virt_addr_valid<T>(p: *const T) -> bool {
+    unsafe { c::rust_virt_addr_valid(p.cast()) }
+}
+
 pub fn msleep(ms: u32) {
     unsafe { c::msleep(ms) }
 }

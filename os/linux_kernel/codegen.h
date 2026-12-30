@@ -278,6 +278,12 @@ static inline void *rust_page_address(struct page *page)
 	return page_address(page);
 }
 
+/* a macro on x86: whether a pointer addresses the kernel's direct map */
+static inline bool rust_virt_addr_valid(const void *p)
+{
+	return virt_addr_valid(p);
+}
+
 /*
  * A bio's pages mapped as one buffer: PAGE_KERNEL isn't a constant - on x86
  * it has the memory encryption mask.
