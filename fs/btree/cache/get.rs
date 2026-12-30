@@ -24,10 +24,10 @@ use crate::types::L1_CACHE_BYTES;
 fn btree_node_mem_ptr<'f>(fs: &'f Fs, k: &BkeyI) -> Option<&'f BtreeNode> {
     let p = BkeySC::from(k).arm::<BtreePtrV2>()?;
     let mem_ptr = p.v().mem_ptr.get() as *const BtreeNode;
-    // mem_ptr is a lockless cache hint from on-disk or journal metadata: only
-    // dereference it when it names a valid kernel address, else fall through
-    // to the lookup by hash_val, which never trusts mem_ptr.
-    (!mem_ptr.is_null() && virt_addr_valid(mem_ptr))
+    // mem_ptr is an untrusted lockless cache hint from on-disk or journal
+    // metadata: even valid and aligned, it is only a hint and the cached node
+    // is checked by hash_val after locking. Fall through to the hash_val lookup.
+    (!mem_ptr.is_null() && mem_ptr.is_aligned() && virt_addr_valid(mem_ptr))
         .then(|| unsafe { cached_node(fs, mem_ptr) })
 }
 

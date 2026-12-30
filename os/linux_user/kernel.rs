@@ -21,10 +21,11 @@ pub fn is_vmalloc_addr<T>(_p: *const T) -> bool {
     false
 }
 
-/// Userspace addresses aren't the kernel's direct map: as C's __KERNEL__
-/// guard, no check here.
+/// Userspace addresses aren't the kernel's direct map, and mem_ptr is an
+/// untrusted on-disk/journal cache hint that must never be dereferenced here:
+/// return false so the lookup by hash_val runs instead.
 pub fn virt_addr_valid<T>(_p: *const T) -> bool {
-    true
+    false
 }
 
 /// @buf filled from the OS's CSPRNG. It can't fail - getrandom(2) blocks
